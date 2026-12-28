@@ -19,7 +19,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from jose import JWTError, jwt
-from sqlalchemy import delete, func, or_, select, text, update
+from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from webauthn import (
     generate_authentication_options,
@@ -7690,7 +7690,11 @@ async def prune_audit(
         raise HTTPException(status_code=400, detail="Audit retention policy is not configured")
 
     cutoff_at = now_utc() - timedelta(days=org.audit_retention_days)
-    filters = [AuditEvent.org_id == org.id, AuditEvent.created_at < cutoff_at]
+    owned = AuditEvent.org_id == org.id
+    if org.slug == settings.bootstrap_org_slug:
+        # Failed sign-ins belong to no organization; the install organization's retention covers them.
+        owned = or_(owned, and_(AuditEvent.org_id.is_(None), AuditEvent.action == "auth.failed"))
+    filters = [owned, AuditEvent.created_at < cutoff_at]
     if body.dry_run:
         count_result = await db.execute(select(func.count()).select_from(AuditEvent).where(*filters))
         pruned_count = int(count_result.scalar_one())

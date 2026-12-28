@@ -283,8 +283,11 @@ async def enforce_rate_limit(
     limit: int,
     window_seconds: int,
 ) -> None:
-    if await count_in_window(db, key=key, window_seconds=window_seconds) > limit:
-        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+    count = await count_in_window(db, key=key, window_seconds=window_seconds)
+    if count > limit:
+        refused = HTTPException(status_code=429, detail="Rate limit exceeded")
+        refused.first_over_limit = count == limit + 1  # only this one is audited
+        raise refused
 
 
 async def count_in_window(db: AsyncSession, *, key: str, window_seconds: int) -> int:
@@ -353,6 +356,8 @@ async def record_auth_failure(db: AsyncSession, request: Request, exc: HTTPExcep
     """Audit one refused sign-in or re-authentication, and alert the owner once per burst on an account."""
     # Drop whatever the refused request had not committed, so recording it cannot save half a sign-in.
     await db.rollback()
+    if exc.status_code == 429 and not getattr(exc, "first_over_limit", False):
+        return
     try:
         body = await request.json()
     except ValueError:
@@ -379,6 +384,14 @@ async def record_auth_failure(db: AsyncSession, request: Request, exc: HTTPExcep
         user = await db.get(User, user_id)
     else:
         return  # a missing or bad bearer token on an account route is not a credential attempt
+
+    # One budget for every target, so guessing across many emails cannot fill the database.
+    recorded = await count_in_window(db, key="auth-failed-budget", window_seconds=60)
+    over = recorded - settings.auth_failure_audit_budget_per_minute
+    if over > 0:
+        if over == 1 or over % 100 == 0:
+            logger.warning("Failed sign-ins over budget: %d not recorded this minute", over)
+        return
 
     email = user.email if user else email
     email_hash = token_hash(email) if email else None
@@ -409,6 +422,12 @@ async def record_auth_failure(db: AsyncSession, request: Request, exc: HTTPExcep
     window = settings.auth_failure_alert_window_seconds
     failures = await count_in_window(db, key=f"auth-failed:{target_id}", window_seconds=window)
     if not user_id or failures != settings.auth_failure_alert_threshold:
+        return
+    alerts = await count_in_window(db, key="auth-failed-alerts", window_seconds=window)
+    over = alerts - settings.auth_failure_alert_cap
+    if over > 0:
+        if over == 1:
+            logger.warning("Failed sign-in alert cap reached: no more alerts for up to %ds", window)
         return
     ip_address = client_ip(request) or "unknown"
     logger.warning("Repeated failed sign-ins for user %s: %d within %ds, last from %s", user_id, failures, window,
@@ -713,10 +732,16 @@ async def create_user(
     return user
 
 
+# Checked when there is no usable account, so that answer takes as long as a wrong password.
+DUMMY_PASSWORD_HASH = hash_password("no account has this password")
+
+
 async def authenticate_password(db: AsyncSession, email: str, password: str) -> User:
     result = await db.execute(select(User).where(User.email == email.strip().lower()))
     user = result.scalar_one_or_none()
-    if not user or user.disabled or not verify_password(password, user.password_hash):
+    usable = user is not None and not user.disabled and bool(user.password_hash)
+    matches = verify_password(password, user.password_hash if usable else DUMMY_PASSWORD_HASH)
+    if not (usable and matches):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     return user
 
