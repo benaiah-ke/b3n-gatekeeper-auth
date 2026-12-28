@@ -283,6 +283,15 @@ async def enforce_rate_limit(
     limit: int,
     window_seconds: int,
 ) -> None:
+    count = await count_in_window(db, key=key, window_seconds=window_seconds)
+    if count > limit:
+        refused = HTTPException(status_code=429, detail="Rate limit exceeded")
+        refused.first_over_limit = count == limit + 1  # only this one is audited
+        raise refused
+
+
+async def count_in_window(db: AsyncSession, *, key: str, window_seconds: int) -> int:
+    """Count one hit against a fixed window, commit, and return the total so far."""
     now = now_utc()
     cutoff = now - timedelta(seconds=window_seconds)
     active = await db.execute(
@@ -310,19 +319,131 @@ async def enforce_rate_limit(
         db.add(RateLimitBucket(key=key, count=1, window_start=now))
         try:
             await db.commit()
-            return
+            return 1
         except IntegrityError:
             await db.rollback()
-            await enforce_rate_limit(
-                db,
-                key=key,
-                limit=limit,
-                window_seconds=window_seconds,
-            )
-            return
+            return await count_in_window(db, key=key, window_seconds=window_seconds)
     await db.commit()
-    if count > limit:
-        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+    return count
+
+
+# A correct first factor that only asks for the second one is audited but does not count toward a burst.
+SECOND_FACTOR_PROMPTS = {"TOTP code required", "Passkey verification required", "Passkey sign-in required"}
+
+
+def mask_email(email: str) -> str:
+    local, _, domain = email.partition("@")
+    return f"{local[:1]}***@{domain}"
+
+
+def _auth_failure_kind(route: str, status_code: int, detail: str) -> str:
+    if status_code == 429:
+        return "rate_limit"
+    if detail == "Invalid TOTP code" or detail == "TOTP code required":
+        return "totp"
+    if detail == "Invalid recovery code":
+        return "recovery_code"
+    if "passkey" in route:
+        return "passkey"
+    if detail == "Invalid or expired code":
+        return "email_code"
+    if "invitation" in detail:
+        return "invitation"
+    return "password"
+
+
+async def record_auth_failure(db: AsyncSession, request: Request, exc: HTTPException) -> None:
+    """Audit one refused sign-in or re-authentication, and alert the owner once per burst on an account."""
+    # Drop whatever the refused request had not committed, so recording it cannot save half a sign-in.
+    await db.rollback()
+    if exc.status_code == 429 and not getattr(exc, "first_over_limit", False):
+        return
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    body = body if isinstance(body, dict) else {}
+    route = request.url.path
+    email = body.get("email")
+    email = email.strip().lower()[:320] if isinstance(email, str) else ""
+    user_id = getattr(request.state, "user_id", None)
+    user = None
+    if email:
+        user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
+    elif route.endswith("/passkeys/authentication/verify"):
+        credential = body.get("credential")
+        credential_id = credential.get("id") if isinstance(credential, dict) else None
+        if isinstance(credential_id, str):
+            result = await db.execute(
+                select(User)
+                .join(WebAuthnCredential, WebAuthnCredential.user_id == User.id)
+                .where(WebAuthnCredential.credential_id_hash == token_hash(credential_id))
+            )
+            user = result.scalar_one_or_none()
+    elif user_id:
+        user = await db.get(User, user_id)
+    else:
+        return  # a missing or bad bearer token on an account route is not a credential attempt
+
+    # One budget for every target, so guessing across many emails cannot fill the database.
+    recorded = await count_in_window(db, key="auth-failed-budget", window_seconds=60)
+    over = recorded - settings.auth_failure_audit_budget_per_minute
+    if over > 0:
+        if over == 1 or over % 100 == 0:
+            logger.warning("Failed sign-ins over budget: %d not recorded this minute", over)
+        return
+
+    email = user.email if user else email
+    email_hash = token_hash(email) if email else None
+    details = {
+        "kind": _auth_failure_kind(route, exc.status_code, str(exc.detail)),
+        "route": route,
+        "reason": str(exc.detail),
+        "status": exc.status_code,
+        "user_agent": request.headers.get("user-agent", "")[:300],
+    }
+    if email:
+        details |= {"email": mask_email(email), "email_hash": email_hash}
+    target_id = user.id if user else email_hash
+    # Not the actor: whoever failed has not proved they are this account.
+    await audit(
+        db,
+        "auth.failed",
+        target_type="user" if user else "email" if email else None,
+        target_id=target_id,
+        details=details,
+        request=request,
+    )
+    user_id, account = (user.id, user.email) if user else (None, None)
+    await db.commit()
+    if not target_id or str(exc.detail) in SECOND_FACTOR_PROMPTS:
+        return
+    # ponytail: fixed window (same as the rate limits), so a burst split across two windows can stay under it.
+    window = settings.auth_failure_alert_window_seconds
+    failures = await count_in_window(db, key=f"auth-failed:{target_id}", window_seconds=window)
+    if not user_id or failures != settings.auth_failure_alert_threshold:
+        return
+    alerts = await count_in_window(db, key="auth-failed-alerts", window_seconds=window)
+    over = alerts - settings.auth_failure_alert_cap
+    if over > 0:
+        if over == 1:
+            logger.warning("Failed sign-in alert cap reached: no more alerts for up to %ds", window)
+        return
+    ip_address = client_ip(request) or "unknown"
+    logger.warning("Repeated failed sign-ins for user %s: %d within %ds, last from %s", user_id, failures, window,
+                   ip_address)
+    send_security_alert(
+        "Repeated failed sign-ins",
+        [
+            "Action: auth.failed",
+            f"Account: {account}",
+            f"Failed attempts: {failures} within {window // 60} minutes",
+            f"Last kind: {details['kind']}",
+            f"Last client IP: {ip_address}",
+            f"Time (UTC): {now_utc():%Y-%m-%d %H:%M:%S}",
+        ],
+        f"gatekeeper-auth-failed-{user_id}-{now_utc():%Y%m%d%H%M%S}",
+    )
 
 
 # Tests swap in httpx.MockTransport; production uses the default network transport.
@@ -611,10 +732,16 @@ async def create_user(
     return user
 
 
+# Checked when there is no usable account, so that answer takes as long as a wrong password.
+DUMMY_PASSWORD_HASH = hash_password("no account has this password")
+
+
 async def authenticate_password(db: AsyncSession, email: str, password: str) -> User:
     result = await db.execute(select(User).where(User.email == email.strip().lower()))
     user = result.scalar_one_or_none()
-    if not user or user.disabled or not verify_password(password, user.password_hash):
+    usable = user is not None and not user.disabled and bool(user.password_hash)
+    matches = verify_password(password, user.password_hash if usable else DUMMY_PASSWORD_HASH)
+    if not (usable and matches):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     return user
 

@@ -58,6 +58,7 @@ async def current_principal(
         scopes = await effective_api_token_scopes(db, api_token)
         if scopes is None:
             raise HTTPException(status_code=401, detail="Invalid API token")
+        request.state.user_id = api_token.user_id
         api_token.last_used_at = now_utc()
         await db.commit()
         return Principal(
@@ -106,6 +107,7 @@ async def current_principal(
             raise HTTPException(status_code=401, detail="Invalid client")
         await enforce_session_idle_timeout(db, session=session, client=client, commit_on_expire=True)
         await db.commit()
+        request.state.user_id = subject
     return Principal(
         subject=subject,
         auth_type=token_type,

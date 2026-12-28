@@ -12,6 +12,7 @@ os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from webauthn.helpers import bytes_to_base64url
@@ -8085,3 +8086,277 @@ async def test_passwordless_email_change_requires_a_recent_session():
         )
         assert fresh.status_code == 200
         assert fresh.json()["status"] == "sent"
+
+
+async def auth_failures() -> list[AuditEvent]:
+    async with async_session_factory() as db:
+        return list((await db.execute(select(AuditEvent).where(AuditEvent.action == "auth.failed"))).scalars())
+
+
+@pytest.mark.asyncio
+async def test_failed_password_logins_are_audited_without_creating_users():
+    async with await client() as ac:
+        await register(ac, json={"email": "owner@example.com", "password": "correct horse battery"})
+        responses = [
+            await ac.post(
+                "/api/v1/auth/login",
+                headers={"User-Agent": "probe/1.0"},
+                json={"email": email, "password": "wrong password value"},
+            )
+            for email in ("owner@example.com", "nobody@example.com")
+        ]
+    assert [(r.status_code, r.json()) for r in responses] == [(401, {"detail": "Invalid email or password"})] * 2
+
+    events = {event.details["email"]: event for event in await auth_failures()}
+    assert set(events) == {"o***@example.com", "n***@example.com"}
+    known, unknown = events["o***@example.com"], events["n***@example.com"]
+    assert known.ip_address == "127.0.0.1"
+    assert known.details["user_agent"] == "probe/1.0"
+    assert known.details["route"] == "/api/v1/auth/login"
+    assert known.details["kind"] == "password"
+    assert known.target_type == "user"
+    assert unknown.target_type == "email"
+    stored = json.dumps([event.details for event in events.values()])
+    assert "wrong password value" not in stored and "owner@example.com" not in stored
+    async with async_session_factory() as db:
+        assert set((await db.execute(select(User.email))).scalars()) == {"owner@example.com"}
+
+
+@pytest.mark.asyncio
+async def test_failed_email_code_totp_passkey_and_rate_limit_attempts_are_audited(monkeypatch):
+    monkeypatch.setattr(settings, "email_code_login_enabled", True)
+    password = "correct horse battery"
+    async with await client() as ac:
+        owner = await register(ac, json={"email": "owner@example.com", "password": password})
+        headers = {"Authorization": f"Bearer {owner.json()['access_token']}"}
+
+        code = await ac.post(
+            "/api/v1/auth/email-code/verify", json={"email": "owner@example.com", "code": "WRONGCOD"}
+        )
+        assert code.status_code == 401
+
+        current = await ac.post(
+            "/api/v1/auth/password/change",
+            headers=headers,
+            json={"current_password": "wrong password value", "new_password": "another horse battery"},
+        )
+        assert current.status_code == 401
+
+        setup = await ac.post("/api/v1/auth/mfa/totp/setup", headers=headers)
+        secret = setup.json()["secret"]
+        enabled = await ac.post("/api/v1/auth/mfa/totp/enable", headers=headers, json={"code": totp_code(secret)})
+        assert enabled.status_code == 200
+        login = {"email": "owner@example.com", "password": password}
+        assert (await ac.post("/api/v1/auth/login", json={**login, "totp_code": "000000x"})).status_code == 401
+        assert (await ac.post("/api/v1/auth/login", json={**login, "recovery_code": "nope-nope"})).status_code == 401
+
+        passkey = await ac.post(
+            "/api/v1/auth/passkeys/authentication/verify", json={"challenge_id": "missing", "credential": {}}
+        )
+        assert passkey.status_code == 400
+
+        for _attempt in range(9):
+            limited = await ac.post("/api/v1/auth/login", json={**login, "password": "wrong password value"})
+        assert limited.status_code == 429
+
+        # An unauthenticated call to an account route is not a credential failure.
+        ac.cookies.clear()
+        anonymous = await ac.post("/api/v1/auth/mfa/totp/enable", json={"code": "123456"})
+        assert anonymous.status_code == 401
+
+    events = await auth_failures()
+    kinds = [event.details["kind"] for event in events]
+    for kind in ("email_code", "password", "totp", "recovery_code", "passkey", "rate_limit"):
+        assert kind in kinds
+    routes = {event.details["route"] for event in events}
+    assert "/api/v1/auth/password/change" in routes
+    assert "/api/v1/auth/mfa/totp/enable" not in routes
+    assert "WRONGCOD" not in json.dumps([event.details for event in events])
+
+
+@pytest.mark.asyncio
+async def test_failed_login_burst_sends_exactly_one_owner_alert(monkeypatch):
+    sent: list[dict] = []
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        attributes = json.loads(request.content)["data"]["attributes"]
+        if attributes["subject"] == "[GateKeeper] Repeated failed sign-ins":
+            sent.append(attributes)
+        return httpx.Response(202)
+
+    monkeypatch.setattr(alerts, "_transport", httpx.MockTransport(accept))
+    monkeypatch.setattr(settings, "sendy_api_key", "test-sendy-key")
+    monkeypatch.setattr(settings, "alert_email_to", "ops@example.com")
+    monkeypatch.setattr(settings, "auth_failure_alert_threshold", 3)
+    async with await client() as ac:
+        await register(ac, json={"email": "owner@example.com", "password": "correct horse battery"})
+        for attempt in range(6):
+            for email in ("owner@example.com", "nobody@example.com"):
+                await ac.post("/api/v1/auth/login", json={"email": email, "password": "wrong password value"})
+            await asyncio.gather(*alerts._pending)
+            assert len(sent) == (1 if attempt >= 2 else 0)
+    assert "owner@example.com" in sent[0]["text"]
+    assert "wrong password value" not in sent[0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_malformed_request_bodies_return_422():
+    async with await client() as ac:
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        for path in ("/oauth/token", "/oauth/device_authorization", "/api/v1/auth/login"):
+            for headers, content in (
+                (form, b"client_id=abc&junk=\xff\xfe"),
+                ({"Content-Type": "application/octet-stream"}, b"\xff\xfe\x00"),
+                ({"Content-Type": "application/json"}, b'{"client_id": NaN}'),
+            ):
+                response = await ac.post(path, headers=headers, content=content)
+                assert response.status_code in {400, 422}, (path, content, response.status_code)
+
+
+async def add_users(*emails: str) -> dict[str, str]:
+    async with async_session_factory() as db:
+        users = [await services.create_user(db, email=email, password="correct horse battery") for email in emails]
+        await db.commit()
+        return {user.email: user.id for user in users}
+
+
+async def wrong_password(ac: AsyncClient, email: str) -> httpx.Response:
+    return await ac.post("/api/v1/auth/login", json={"email": email, "password": "wrong password value"})
+
+
+@pytest.mark.asyncio
+async def test_a_recording_failure_leaves_the_refusal_unchanged(monkeypatch):
+    def broken(email):
+        raise RuntimeError("recording is broken")
+
+    monkeypatch.setattr(services, "mask_email", broken)
+    async with await client() as ac:
+        response = await wrong_password(ac, "nobody@example.com")
+    assert (response.status_code, response.json()) == (401, {"detail": "Invalid email or password"})
+    assert await auth_failures() == []
+
+
+@pytest.mark.asyncio
+async def test_second_factor_prompt_is_audited_but_not_counted(monkeypatch):
+    monkeypatch.setattr(settings, "auth_failure_alert_threshold", 1)
+    user_id = (await add_users("mfa@example.com"))["mfa@example.com"]
+    async with async_session_factory() as db:
+        (await db.get(User, user_id)).mfa_totp_enabled_at = security.now_utc()
+        await db.commit()
+    async with await client() as ac:
+        response = await ac.post(
+            "/api/v1/auth/login", json={"email": "mfa@example.com", "password": "correct horse battery"}
+        )
+    assert response.json() == {"detail": "TOTP code required"}
+    assert [event.details["reason"] for event in await auth_failures()] == ["TOTP code required"]
+    async with async_session_factory() as db:
+        assert await db.get(RateLimitBucket, f"auth-failed:{user_id}") is None
+
+
+@pytest.mark.asyncio
+async def test_failed_passkey_sign_in_is_tied_to_the_credential_owner():
+    user_id = (await add_users("key@example.com"))["key@example.com"]
+    async with async_session_factory() as db:
+        db.add(
+            WebAuthnCredential(
+                user_id=user_id,
+                credential_id="known-credential",
+                credential_id_hash=security.token_hash("known-credential"),
+                public_key="unused",
+                name="Laptop",
+            )
+        )
+        await db.commit()
+    async with await client() as ac:
+        response = await ac.post(
+            "/api/v1/auth/passkeys/authentication/verify",
+            json={"challenge_id": "missing", "credential": {"id": "known-credential"}},
+        )
+    assert response.status_code == 400
+    [event] = await auth_failures()
+    assert (event.target_type, event.target_id, event.details["kind"]) == ("user", user_id, "passkey")
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_attempts_are_audited_once_per_window():
+    async with await client() as ac:
+        statuses = [(await wrong_password(ac, "nobody@example.com")).status_code for _ in range(14)]
+    assert statuses == [401] * 10 + [429] * 4
+    kinds = [event.details["kind"] for event in await auth_failures()]
+    assert sorted(kinds) == ["password"] * 10 + ["rate_limit"]
+
+
+@pytest.mark.asyncio
+async def test_audit_rows_stop_at_the_global_budget(monkeypatch, caplog):
+    monkeypatch.setattr(settings, "auth_failure_audit_budget_per_minute", 3)
+    async with await client() as ac:
+        for number in range(6):
+            assert (await wrong_password(ac, f"nobody{number}@example.com")).status_code == 401
+    assert len(await auth_failures()) == 3
+    async with async_session_factory() as db:
+        keys = (await db.execute(select(RateLimitBucket.key))).scalars().all()
+    assert len([key for key in keys if key.startswith("auth-failed:")]) == 3
+    assert [r.getMessage() for r in caplog.records if "over budget" in r.getMessage()] == [
+        "Failed sign-ins over budget: 1 not recorded this minute"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_burst_alerts_are_capped_across_accounts(monkeypatch, caplog):
+    monkeypatch.setattr(settings, "auth_failure_alert_threshold", 1)
+    monkeypatch.setattr(settings, "auth_failure_alert_cap", 2)
+    sent: list[str] = []
+    monkeypatch.setattr(
+        services, "send_security_alert", lambda subject, lines, key: sent.append(key) if "auth-failed" in key else None
+    )
+    emails = [f"user{number}@example.com" for number in range(5)]
+    await add_users(*emails)
+    async with await client() as ac:
+        for email in emails:
+            await wrong_password(ac, email)
+    assert len(sent) == 2
+    assert len([r for r in caplog.records if "alert cap" in r.getMessage()]) == 1
+
+
+@pytest.mark.asyncio
+async def test_missing_and_disabled_users_still_cost_a_password_check(monkeypatch):
+    user_id = (await add_users("off@example.com"))["off@example.com"]
+    checked: list[str | None] = []
+
+    def record(password, password_hash):
+        checked.append(password_hash)
+        return True
+
+    monkeypatch.setattr(services, "verify_password", record)
+    async with async_session_factory() as db:
+        (await db.get(User, user_id)).disabled = True
+        await db.commit()
+        for email in ("off@example.com", "nobody@example.com"):
+            with pytest.raises(HTTPException) as refused:
+                await services.authenticate_password(db, email, "correct horse battery")
+            assert refused.value.status_code == 401
+    assert checked == [services.DUMMY_PASSWORD_HASH] * 2
+
+
+@pytest.mark.asyncio
+async def test_prune_removes_old_failed_sign_ins_that_have_no_organization():
+    async with await client() as ac:
+        owner = await register(ac, json={"email": "owner@example.com", "password": "correct horse battery"})
+        headers = {"Authorization": f"Bearer {owner.json()['access_token']}"}
+        org_id = owner.json()["orgs"][0]["id"]
+        await ac.patch(f"/api/v1/orgs/{org_id}", headers=headers, json={"audit_retention_days": 7})
+        async with async_session_factory() as db:
+            for target, action, days in (
+                ("old", "auth.failed", 30),
+                ("recent", "auth.failed", 1),
+                ("other", "auth.signup.refused", 30),
+            ):
+                created_at = security.now_utc() - timedelta(days=days)
+                db.add(AuditEvent(action=action, target_id=target, details={}, created_at=created_at))
+            await db.commit()
+        for dry_run in (True, False):
+            pruned = await ac.post("/api/v1/audit/prune", headers=headers, json={"org_id": org_id, "dry_run": dry_run})
+            assert pruned.json()["pruned_count"] == 1
+    async with async_session_factory() as db:
+        left = (await db.execute(select(AuditEvent.target_id).where(AuditEvent.org_id.is_(None)))).scalars().all()
+    assert "old" not in left and {"recent", "other"} <= set(left)
