@@ -8085,3 +8085,128 @@ async def test_passwordless_email_change_requires_a_recent_session():
         )
         assert fresh.status_code == 200
         assert fresh.json()["status"] == "sent"
+
+
+async def auth_failures() -> list[AuditEvent]:
+    async with async_session_factory() as db:
+        return list((await db.execute(select(AuditEvent).where(AuditEvent.action == "auth.failed"))).scalars())
+
+
+@pytest.mark.asyncio
+async def test_failed_password_logins_are_audited_without_creating_users():
+    async with await client() as ac:
+        await register(ac, json={"email": "owner@example.com", "password": "correct horse battery"})
+        responses = [
+            await ac.post(
+                "/api/v1/auth/login",
+                headers={"User-Agent": "probe/1.0"},
+                json={"email": email, "password": "wrong password value"},
+            )
+            for email in ("owner@example.com", "nobody@example.com")
+        ]
+    assert [(r.status_code, r.json()) for r in responses] == [(401, {"detail": "Invalid email or password"})] * 2
+
+    events = {event.details["email"]: event for event in await auth_failures()}
+    assert set(events) == {"o***@example.com", "n***@example.com"}
+    known, unknown = events["o***@example.com"], events["n***@example.com"]
+    assert known.ip_address == "127.0.0.1"
+    assert known.details["user_agent"] == "probe/1.0"
+    assert known.details["route"] == "/api/v1/auth/login"
+    assert known.details["kind"] == "password"
+    assert known.target_type == "user"
+    assert unknown.target_type == "email"
+    stored = json.dumps([event.details for event in events.values()])
+    assert "wrong password value" not in stored and "owner@example.com" not in stored
+    async with async_session_factory() as db:
+        assert set((await db.execute(select(User.email))).scalars()) == {"owner@example.com"}
+
+
+@pytest.mark.asyncio
+async def test_failed_email_code_totp_passkey_and_rate_limit_attempts_are_audited(monkeypatch):
+    monkeypatch.setattr(settings, "email_code_login_enabled", True)
+    password = "correct horse battery"
+    async with await client() as ac:
+        owner = await register(ac, json={"email": "owner@example.com", "password": password})
+        headers = {"Authorization": f"Bearer {owner.json()['access_token']}"}
+
+        code = await ac.post(
+            "/api/v1/auth/email-code/verify", json={"email": "owner@example.com", "code": "WRONGCOD"}
+        )
+        assert code.status_code == 401
+
+        current = await ac.post(
+            "/api/v1/auth/password/change",
+            headers=headers,
+            json={"current_password": "wrong password value", "new_password": "another horse battery"},
+        )
+        assert current.status_code == 401
+
+        setup = await ac.post("/api/v1/auth/mfa/totp/setup", headers=headers)
+        secret = setup.json()["secret"]
+        enabled = await ac.post("/api/v1/auth/mfa/totp/enable", headers=headers, json={"code": totp_code(secret)})
+        assert enabled.status_code == 200
+        login = {"email": "owner@example.com", "password": password}
+        assert (await ac.post("/api/v1/auth/login", json={**login, "totp_code": "000000x"})).status_code == 401
+        assert (await ac.post("/api/v1/auth/login", json={**login, "recovery_code": "nope-nope"})).status_code == 401
+
+        passkey = await ac.post(
+            "/api/v1/auth/passkeys/authentication/verify", json={"challenge_id": "missing", "credential": {}}
+        )
+        assert passkey.status_code == 400
+
+        for _attempt in range(9):
+            limited = await ac.post("/api/v1/auth/login", json={**login, "password": "wrong password value"})
+        assert limited.status_code == 429
+
+        # An unauthenticated call to an account route is not a credential failure.
+        ac.cookies.clear()
+        anonymous = await ac.post("/api/v1/auth/mfa/totp/enable", json={"code": "123456"})
+        assert anonymous.status_code == 401
+
+    events = await auth_failures()
+    kinds = [event.details["kind"] for event in events]
+    for kind in ("email_code", "password", "totp", "recovery_code", "passkey", "rate_limit"):
+        assert kind in kinds
+    routes = {event.details["route"] for event in events}
+    assert "/api/v1/auth/password/change" in routes
+    assert "/api/v1/auth/mfa/totp/enable" not in routes
+    assert "WRONGCOD" not in json.dumps([event.details for event in events])
+
+
+@pytest.mark.asyncio
+async def test_failed_login_burst_sends_exactly_one_owner_alert(monkeypatch):
+    sent: list[dict] = []
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        attributes = json.loads(request.content)["data"]["attributes"]
+        if attributes["subject"] == "[GateKeeper] Repeated failed sign-ins":
+            sent.append(attributes)
+        return httpx.Response(202)
+
+    monkeypatch.setattr(alerts, "_transport", httpx.MockTransport(accept))
+    monkeypatch.setattr(settings, "sendy_api_key", "test-sendy-key")
+    monkeypatch.setattr(settings, "alert_email_to", "ops@example.com")
+    monkeypatch.setattr(settings, "auth_failure_alert_threshold", 3)
+    async with await client() as ac:
+        await register(ac, json={"email": "owner@example.com", "password": "correct horse battery"})
+        for attempt in range(6):
+            for email in ("owner@example.com", "nobody@example.com"):
+                await ac.post("/api/v1/auth/login", json={"email": email, "password": "wrong password value"})
+            await asyncio.gather(*alerts._pending)
+            assert len(sent) == (1 if attempt >= 2 else 0)
+    assert "owner@example.com" in sent[0]["text"]
+    assert "wrong password value" not in sent[0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_malformed_request_bodies_return_422():
+    async with await client() as ac:
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        for path in ("/oauth/token", "/oauth/device_authorization", "/api/v1/auth/login"):
+            for headers, content in (
+                (form, b"client_id=abc&junk=\xff\xfe"),
+                ({"Content-Type": "application/octet-stream"}, b"\xff\xfe\x00"),
+                ({"Content-Type": "application/json"}, b'{"client_id": NaN}'),
+            ):
+                response = await ac.post(path, headers=headers, content=content)
+                assert response.status_code in {400, 422}, (path, content, response.status_code)

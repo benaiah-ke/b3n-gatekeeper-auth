@@ -14,6 +14,7 @@ from urllib.parse import quote, urlencode, urlparse
 
 import httpx
 from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, Response
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -196,6 +197,7 @@ from app.services import (
     org_has_owner,
     org_roles,
     queue_one_time_code,
+    record_auth_failure,
     require_email_delivery,
     rotate_refresh_token,
     send_invitation_email,
@@ -915,7 +917,12 @@ async def request_logging_middleware(request: Request, call_next):
 
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(request: Request, exc: RequestValidationError):
-    return JSONResponse(status_code=422, content={"detail": exc.errors()})
+    try:
+        errors = jsonable_encoder(exc.errors(), custom_encoder={bytes: lambda raw: raw.decode("utf-8", "replace")})
+        return JSONResponse(status_code=422, content={"detail": errors})
+    except ValueError:  # the echoed input has no JSON form (NaN, Infinity), so leave it out
+        errors = [{key: error.get(key) for key in ("type", "loc", "msg")} for error in exc.errors()]
+        return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
 
 
 @app.exception_handler(Exception)
@@ -1009,6 +1016,22 @@ async def oauth_protected_resource_path(resource_path: str, db: AsyncSession = D
     return await mcp_metadata_for(resource_path, db)
 
 
+async def audit_auth_failures(request: Request, db: AsyncSession = Depends(get_db)):
+    """Route dependency: record every refused credential on the routes that check one."""
+    try:
+        yield
+    except HTTPException as exc:
+        if exc.status_code in {401, 429} or (exc.status_code == 400 and "/passkey" in request.url.path):
+            try:
+                await record_auth_failure(db, request, exc)
+            except Exception:  # the caller still gets the original refusal
+                logger.exception("Could not record a failed sign-in on %s", request.url.path)
+        raise
+
+
+AUDITS_AUTH_FAILURES = [Depends(audit_auth_failures)]
+
+
 async def refuse_registration(
     db: AsyncSession,
     action: str,
@@ -1078,7 +1101,7 @@ async def signup(body: SignupRequest, request: Request, response: Response, db: 
     )
 
 
-@app.post("/api/v1/auth/login", response_model=TokenResponse)
+@app.post("/api/v1/auth/login", response_model=TokenResponse, dependencies=AUDITS_AUTH_FAILURES)
 async def login(body: LoginRequest, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
     await enforce_rate_limit(
         db,
@@ -1477,7 +1500,7 @@ async def update_me(
     return user_read(user)
 
 
-@app.post("/api/v1/auth/password/change", response_model=PasswordChangeResponse)
+@app.post("/api/v1/auth/password/change", response_model=PasswordChangeResponse, dependencies=AUDITS_AUTH_FAILURES)
 async def change_password(
     body: PasswordChangeRequest,
     request: Request,
@@ -1510,7 +1533,7 @@ async def change_password(
     return PasswordChangeResponse(status="updated", revoked_count=revoked_count, current_session_kept=True)
 
 
-@app.post("/api/v1/auth/email/change/request")
+@app.post("/api/v1/auth/email/change/request", dependencies=AUDITS_AUTH_FAILURES)
 async def request_email_change(
     body: EmailChangeRequest,
     request: Request,
@@ -1557,7 +1580,7 @@ async def request_email_change(
     return {"status": "sent"}
 
 
-@app.post("/api/v1/auth/email/change/confirm", response_model=EmailChangeResponse)
+@app.post("/api/v1/auth/email/change/confirm", response_model=EmailChangeResponse, dependencies=AUDITS_AUTH_FAILURES)
 async def confirm_email_change(
     body: EmailChangeConfirm,
     request: Request,
@@ -1720,7 +1743,11 @@ async def export_account(
     }
 
 
-@app.post("/api/v1/auth/account/deactivate", response_model=AccountDeactivateResponse)
+@app.post(
+    "/api/v1/auth/account/deactivate",
+    response_model=AccountDeactivateResponse,
+    dependencies=AUDITS_AUTH_FAILURES,
+)
 async def deactivate_account(
     body: AccountDeactivateRequest,
     request: Request,
@@ -1986,6 +2013,7 @@ async def passkey_authentication_options(
 @app.post(
     "/api/v1/auth/passkeys/authentication/verify",
     response_model=TokenResponse,
+    dependencies=AUDITS_AUTH_FAILURES,
 )
 async def verify_passkey_authentication(
     body: PasskeyAuthenticationVerifyRequest,
@@ -2185,7 +2213,7 @@ async def setup_totp(principal: Principal = Depends(current_principal), db: Asyn
     )
 
 
-@app.post("/api/v1/auth/mfa/totp/enable", response_model=TotpEnableRead)
+@app.post("/api/v1/auth/mfa/totp/enable", response_model=TotpEnableRead, dependencies=AUDITS_AUTH_FAILURES)
 async def enable_totp(
     body: TotpVerifyRequest,
     request: Request,
@@ -2222,7 +2250,11 @@ async def enable_totp(
     )
 
 
-@app.post("/api/v1/auth/mfa/recovery-codes/regenerate", response_model=MfaRecoveryCodesRead)
+@app.post(
+    "/api/v1/auth/mfa/recovery-codes/regenerate",
+    response_model=MfaRecoveryCodesRead,
+    dependencies=AUDITS_AUTH_FAILURES,
+)
 async def regenerate_recovery_codes(
     body: TotpVerifyRequest,
     principal: Principal = Depends(current_principal),
@@ -2249,7 +2281,7 @@ async def regenerate_recovery_codes(
     return MfaRecoveryCodesRead(recovery_codes=recovery_codes, recovery_codes_remaining=len(recovery_codes))
 
 
-@app.post("/api/v1/auth/mfa/totp/disable", response_model=MfaStatusRead)
+@app.post("/api/v1/auth/mfa/totp/disable", response_model=MfaStatusRead, dependencies=AUDITS_AUTH_FAILURES)
 async def disable_totp(
     body: TotpVerifyRequest,
     request: Request,
@@ -4494,7 +4526,7 @@ async def revoke_invitation(
     return {"status": "revoked", "id": invitation.id}
 
 
-@app.post("/api/v1/auth/invitations/accept", response_model=TokenResponse)
+@app.post("/api/v1/auth/invitations/accept", response_model=TokenResponse, dependencies=AUDITS_AUTH_FAILURES)
 async def accept_invitation(
     body: InvitationAcceptRequest,
     request: Request,
@@ -4653,7 +4685,7 @@ async def request_email_code(body: EmailCodeRequest, request: Request, db: Async
     return {"status": "sent"}
 
 
-@app.post("/api/v1/auth/email-code/verify", response_model=TokenResponse)
+@app.post("/api/v1/auth/email-code/verify", response_model=TokenResponse, dependencies=AUDITS_AUTH_FAILURES)
 async def verify_email_code(
     body: EmailCodeVerify,
     request: Request,
@@ -4715,7 +4747,7 @@ async def request_password_reset(body: PasswordResetRequest, request: Request, d
     return {"status": "sent"}
 
 
-@app.post("/api/v1/auth/password/reset/confirm")
+@app.post("/api/v1/auth/password/reset/confirm", dependencies=AUDITS_AUTH_FAILURES)
 async def confirm_password_reset(
     body: PasswordResetConfirm,
     request: Request,
@@ -6403,7 +6435,7 @@ async def device_passkey_options(
     )
 
 
-@app.post("/api/v1/auth/device/passkey/verify")
+@app.post("/api/v1/auth/device/passkey/verify", dependencies=AUDITS_AUTH_FAILURES)
 async def verify_device_passkey(
     body: PasskeyDeviceVerifyRequest,
     request: Request,
@@ -6490,7 +6522,7 @@ async def verify_device_passkey(
     return {"status": "approved"}
 
 
-@app.post("/api/v1/auth/device/approve")
+@app.post("/api/v1/auth/device/approve", dependencies=AUDITS_AUTH_FAILURES)
 async def approve_device(
     body: DeviceAuthorizeApprove,
     request: Request,

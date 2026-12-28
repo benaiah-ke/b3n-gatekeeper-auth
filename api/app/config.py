@@ -96,6 +96,9 @@ class Settings(BaseSettings):
     sendy_api_url: str = "https://usesendy.com"
     alert_email_from: str = "B3n Alerts <alerts@notifications.b3n.in>"
     alert_email_to: str = ""
+    # This many failed sign-ins on one account inside the window sends one alert.
+    auth_failure_alert_threshold: int = Field(default=10, ge=1)
+    auth_failure_alert_window_seconds: int = Field(default=900, ge=60)
 
     google_client_id: str = ""
     google_client_secret: str = ""
